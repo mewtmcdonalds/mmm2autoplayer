@@ -1,0 +1,504 @@
+if _G.MMM2Autoplayer and type(_G.MMM2Autoplayer.Destroy) == "function" then
+    pcall(_G.MMM2Autoplayer.Destroy)
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local getid = getthreadidentity or getidentity or getthreadcontext
+local setid = setthreadidentity or setidentity or setthreadcontext
+local myid = 8
+if type(getid) == "function" then
+    local ok, v = pcall(getid)
+    if ok and tonumber(v) then myid = v end
+end
+local function fixid()
+    if type(setid) == "function" then pcall(setid, myid) end
+end
+
+local rs = game:GetService("RunService")
+local uis = game:GetService("UserInputService")
+local vim = game:GetService("VirtualInputManager")
+
+local function findmod(name)
+    for _, m in ipairs(getloadedmodules()) do
+        if m:GetFullName() == name then return m end
+    end
+end
+
+local function waitmod(name, timeout)
+    local start = os.clock()
+    repeat
+        local m = findmod(name)
+        if m then return m end
+        task.wait(0.5)
+    until os.clock() - start > timeout
+end
+
+local notes = require(assert(waitmod("Client.Modules.Game.Notes", 120), "notes module missing"))
+local usmod = waitmod("Client.Modules.Client.UserSettings", 10)
+local hzmod = waitmod("Client.Modules.Game.Notes.Mechanics", 10)
+local us = usmod and require(usmod)
+local hz = hzmod and require(hzmod)
+fixid()
+
+local defkeys = { Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.W, Enum.KeyCode.D }
+
+local vk = {
+    A = 0x41, B = 0x42, C = 0x43, D = 0x44, E = 0x45, F = 0x46, G = 0x47,
+    H = 0x48, I = 0x49, J = 0x4A, K = 0x4B, L = 0x4C, M = 0x4D, N = 0x4E,
+    O = 0x4F, P = 0x50, Q = 0x51, R = 0x52, S = 0x53, T = 0x54, U = 0x55,
+    V = 0x56, W = 0x57, X = 0x58, Y = 0x59, Z = 0x5A,
+    Zero = 0x30, One = 0x31, Two = 0x32, Three = 0x33, Four = 0x34,
+    Five = 0x35, Six = 0x36, Seven = 0x37, Eight = 0x38, Nine = 0x39,
+    Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28,
+    Space = 0x20, Semicolon = 0xBA, Quote = 0xDE, Comma = 0xBC,
+    Period = 0xBE, Slash = 0xBF, LeftBracket = 0xDB, RightBracket = 0xDD,
+    Minus = 0xBD, Equals = 0xBB,
+}
+
+local dlead, dgrace, dcool, dhold = 100, 40, 210, 0.08
+
+local st = {
+    on = false,
+    input = "vim",
+    mode = "perfect",
+    jitter = 28,
+    skip = true,
+    dodge = true,
+    key = Enum.KeyCode.F5,
+    hits = 0,
+    dodges = 0,
+    dead = false,
+}
+
+local holds = {}
+local jits = setmetatable({}, { __mode = "k" })
+local rng = Random.new()
+
+local dholdstate = nil
+local dcache = setmetatable({}, { __mode = "k" })
+local dretry = 0
+local dchart, dhits, didx, dlast, dms = nil, nil, 1, -math.huge, -math.huge
+
+local function usget(key)
+    if not us or type(us.Get) ~= "function" then return nil end
+    local ok, v = pcall(us.Get, us, key)
+    fixid()
+    if ok then return v end
+end
+
+local function tokey(v)
+    if typeof(v) == "EnumItem" and v ~= Enum.KeyCode.Unknown then return v end
+    if type(v) == "string" then
+        local ok, kc = pcall(function() return Enum.KeyCode[v] end)
+        if ok then return kc end
+    end
+end
+
+local function lane_key(lane)
+    local n = notes.CurrentKeys or 4
+    local kc = tokey(usget("Key_" .. lane .. "_" .. n .. "K"))
+    if kc then return kc end
+    if n == 4 then return defkeys[lane] end
+end
+
+local function dodgekey()
+    return tokey(usget("Key_Dodge")) or Enum.KeyCode.Space
+end
+
+local function is_hazard(note)
+    if note.Dangerous then return true end
+    if note.Hazard and hz and type(hz.GetHazard) == "function" then
+        local ok, h = pcall(hz.GetHazard, hz, note.Hazard)
+        fixid()
+        if ok and type(h) == "table" and h.HitIsMiss == true then return true end
+    end
+    return false
+end
+
+local function hboff()
+    local v = tonumber(usget("HitboxOffset"))
+    return v and v / 1000 or 0
+end
+
+local function jit(note)
+    local v = jits[note]
+    if v ~= nil then return v end
+    v = 0
+    if st.mode == "legit" then
+        v = ((rng:NextNumber(-1, 1) + rng:NextNumber(-1, 1)) * 0.5 * st.jitter) / 1000
+    end
+    jits[note] = v
+    return v
+end
+
+local function rel(lane)
+    local h = holds[lane]
+    if not h then return end
+    holds[lane] = nil
+    if h.m == "keypress" then
+        if h.vk and type(keyrelease) == "function" then pcall(keyrelease, h.vk) end
+    elseif h.m == "vim" then
+        pcall(vim.SendKeyEvent, vim, false, h.kc, false, game)
+    end
+    if notes.CurrentSide then
+        pcall(notes.Unhit, notes, notes.CurrentSide, lane)
+        fixid()
+    end
+end
+
+local function buildhits(chart)
+    if dcache[chart] ~= nil then return dcache[chart] or nil end
+    local ok, list = pcall(function()
+        local song = chart.Song
+        local inst = song and song.Charts and song.Charts:FindFirstChild(chart.Mode or "Normal")
+        if not inst then error("chart data not found") end
+        local raw = inst:IsA("ModuleScript") and require(inst) or inst.Value
+        fixid()
+        local data = game:GetService("HttpService"):JSONDecode(raw)
+        local out = {}
+        for _, ev in ipairs((data and data.song and data.song.events) or {}) do
+            local t = tonumber(ev[1])
+            if t then
+                for _, act in ipairs(ev[2] or {}) do
+                    local name, v1 = act[1], tostring(act[2] or "")
+                    if name == "KB_AttackFire" or (name == "KB_AttackFireDOUBLE" and v1 ~= "1") then
+                        out[#out + 1] = t + 90
+                    end
+                end
+            end
+        end
+        table.sort(out)
+        return out
+    end)
+    fixid()
+    if not ok then return nil end
+    if type(list) ~= "table" or #list == 0 then
+        dcache[chart] = false
+        return nil
+    end
+    dcache[chart] = list
+    return list
+end
+
+local function reldodge()
+    local h = dholdstate
+    if not h then return end
+    dholdstate = nil
+    if h.m == "keypress" then
+        if h.vk and type(keyrelease) == "function" then pcall(keyrelease, h.vk) end
+    else
+        pcall(vim.SendKeyEvent, vim, false, h.kc, false, game)
+    end
+end
+
+local function pressdodge()
+    local kc = dodgekey()
+    local code = vk[kc.Name]
+    reldodge()
+    if st.input == "keypress" and code and type(keypress) == "function" then
+        dholdstate = { at = os.clock() + dhold, kc = kc, vk = code, m = "keypress" }
+        pcall(keypress, code)
+    else
+        dholdstate = { at = os.clock() + dhold, kc = kc, m = "vim" }
+        pcall(vim.SendKeyEvent, vim, true, kc, false, game)
+    end
+end
+
+local function rellanes()
+    for lane in pairs(holds) do rel(lane) end
+end
+
+local function relall()
+    rellanes()
+    reldodge()
+end
+
+local src = game:HttpGet("https://raw.githubusercontent.com/mewtmcdonalds/honorlibr/refs/heads/main/hmmm")
+src = src:gsub('local CoreGui = game:GetService%("CoreGui"%)', 'local CoreGui = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")')
+fixid()
+local lib = loadstring(src, "honorlib")()
+local ui = lib.new({
+    Title = "Mewt's MMM2 Script",
+    Icon = 125793354703136,
+    Size = Vector2.new(470, 430),
+    HideKey = Enum.KeyCode.K,
+})
+
+local loop, auto
+
+local function kill()
+    if st.dead then return end
+    st.dead = true
+    st.on = false
+    if loop then loop:Disconnect() end
+    pcall(relall)
+    fixid()
+    pcall(function() ui:Destroy() end)
+    _G.MMM2Autoplayer = nil
+end
+
+_G.MMM2Autoplayer = {
+    State = st,
+    Destroy = kill,
+    Toggle = function(v)
+        if v == nil then v = not st.on end
+        if auto then auto:Set(v == true) end
+    end,
+    UI = ui,
+}
+
+local function settext(label, text)
+    fixid()
+    pcall(label.Set, label, text)
+end
+
+local tab = ui:AddTab("Main", 109145681939372)
+local qtab = ui:AddTab("QT", 114885685895091)
+
+tab:AddSection("autoplayer")
+
+auto = tab:AddToggle({
+    Title = "Autoplayer",
+    Description = "Hit notes for you",
+    Default = false,
+    Callback = function(v)
+        st.on = v == true
+        if not st.on then relall() end
+    end,
+})
+
+tab:AddKeybind({
+    Title = "Toggle Key",
+    Default = st.key,
+    Changed = function(k)
+        if k then st.key = k end
+    end,
+    Callback = function()
+        auto:Set(not auto:Get())
+    end,
+})
+
+local picks = { "vim", "keypress", "direct" }
+
+tab:AddDropdown({
+    Title = "Input",
+    Description = "How notes are hit",
+    Values = picks,
+    Default = picks[1],
+    Callback = function(v)
+        relall()
+        st.input = v
+    end,
+})
+
+local modes = { "perfect", "legit" }
+
+tab:AddDropdown({
+    Title = "Mode",
+    Description = "Timing",
+    Values = modes,
+    Default = modes[1],
+    Callback = function(v)
+        st.mode = v
+    end,
+})
+
+tab:AddToggle({
+    Title = "Avoid Death Notes / Hazards",
+    Description = "Ignore notes that hurt",
+    Default = true,
+    Callback = function(v)
+        st.skip = v == true
+    end,
+})
+
+local statlbl = tab:AddLabel("hits 0 | dodge 0 | idle")
+
+tab:AddButton({
+    Title = "Unload script",
+    Callback = kill,
+})
+
+qtab:AddSection("vs qt - termination")
+
+qtab:AddToggle({
+    Title = "Auto Dodge",
+    Description = "Dodge saw attacks",
+    Default = true,
+    Callback = function(v)
+        st.dodge = v == true
+        if not st.dodge then reldodge() end
+    end,
+})
+
+local dkeylbl = qtab:AddLabel("")
+
+local function refresh_key()
+    local name = dodgekey().Name
+    settext(dkeylbl, "dodge key: " .. name)
+end
+refresh_key()
+
+qtab:AddButton({
+    Title = "Refresh Dodge Key",
+    Callback = refresh_key,
+})
+
+local dodgelbl = qtab:AddLabel("no song")
+
+local itab = ui:AddTab("Info", 125793354703136)
+
+local function copy(name, value)
+    local set = setclipboard or toclipboard
+    local ok = type(set) == "function" and pcall(set, value)
+    fixid()
+    ui:Notify({ Title = ok and "Copied" or "Couldn't copy", Text = ok and name or value })
+end
+
+itab:AddParagraph({
+    Title = "Discord & YouTube",
+    Text = "Discord: glushed\nYouTube: @zynlope",
+})
+
+itab:AddButton({
+    Title = "Copy Discord Profile",
+    Callback = function()
+        copy("Discord profile link", "https://discord.com/users/798692960325730315")
+    end,
+})
+
+itab:AddButton({
+    Title = "Copy YouTube Channel",
+    Callback = function()
+        copy("YouTube link", "https://www.youtube.com/@zynlope")
+    end,
+})
+
+itab:AddParagraph({
+    Title = "Other Contacts",
+    Text = "Telegram: zynlope\nRscripts: mewt\nScriptBlox: mewtt / mewt",
+})
+
+itab:AddButton({
+    Title = "Copy Telegram Link",
+    Callback = function()
+        copy("Telegram link", "https://t.me/zynlope")
+    end,
+})
+
+local laststat, lastdodge = "", ""
+
+local function dodge_text()
+    if not st.dodge then return "paused | dodges " .. st.dodges end
+    local chart = notes.CurrentChart
+    if not chart then return "no song | dodges " .. st.dodges end
+    if not dhits then return "no saws in chart | dodges " .. st.dodges end
+    local base = notes.SongClockBase
+    local ms = base and (notes:Clock() - base) * 1000 or 0
+    local nxt = dhits[didx]
+    if nxt then
+        return string.format("saws %d | next %.2fs | dodges %d", #dhits, math.max(nxt - ms, 0) / 1000, st.dodges)
+    end
+    return string.format("saws %d | done | dodges %d", #dhits, st.dodges)
+end
+
+local function step(dt)
+    local ingame = notes.CurrentChart ~= nil and not notes.CurrentChart.Ended
+    local foc = uis.WindowFocused
+    local status = not ingame and "idle" or (st.input == "keypress" and not foc and "unfocused") or "in song"
+
+    local s = string.format("hits %d | dodge %d | %s", st.hits, st.dodges, status)
+    if s ~= laststat then
+        laststat = s
+        settext(statlbl, s)
+    end
+
+    local ds = dodge_text()
+    if ds ~= lastdodge then
+        lastdodge = ds
+        settext(dodgelbl, ds)
+    end
+
+    fixid()
+    if dholdstate and os.clock() >= dholdstate.at then reldodge() end
+
+    local clk = notes:Clock()
+    local chart = notes.CurrentChart
+    if chart ~= dchart or (not dhits and os.clock() >= dretry) then
+        dchart = chart
+        dretry = os.clock() + 1
+        dhits = chart and buildhits(chart) or nil
+        didx, dlast, dms = 1, -math.huge, -math.huge
+    end
+
+    local base = notes.SongClockBase
+    if st.dodge and ingame and not notes.PausedAt and dhits and base then
+        local ms = (clk - base) * 1000
+        if ms < dms - 1000 then didx, dlast = 1, -math.huge end
+        dms = ms
+        while dhits[didx] do
+            local hit = dhits[didx]
+            local at = hit - dlead
+            if dlast + dcool > at then at = dlast + dcool end
+            if ms < at then break end
+            didx = didx + 1
+            if ms <= hit + dgrace then
+                pressdodge()
+                dlast = ms
+                st.dodges = st.dodges + 1
+            end
+        end
+    end
+
+    if not st.on or not ingame or notes.PausedAt or notes.DisableInput or not notes.CurrentSide
+        or (st.input == "keypress" and not foc) then
+        rellanes()
+        return
+    end
+
+    for lane, h in pairs(holds) do
+        if os.clock() >= h.at then rel(lane) end
+    end
+
+    local off = hboff()
+    local half = math.min(dt * 0.5, 0.05)
+
+    for lane, list in pairs(notes.Pending or {}) do
+        if type(list) == "table" then
+            for _, note in ipairs(list) do
+                if not note.Hit and not note.Judged and not note.Missed and not note.Sustaining
+                    and not (st.skip and is_hazard(note))
+                    and clk >= note.HitAt + off + half + jit(note) then
+                    if holds[lane] then rel(lane) end
+                    local len = tonumber(note.Length) or 0
+                    local dur = (len > 0) and (len + 0.02) or 0.03
+                    local kc = lane_key(lane)
+                    local code = kc and vk[kc.Name] or nil
+                    local m = st.input
+
+                    if m == "keypress" and code and type(keypress) == "function" then
+                        holds[lane] = { at = os.clock() + dur, kc = kc, vk = code, m = "keypress" }
+                        pcall(keypress, code)
+                    elseif m == "vim" and kc then
+                        holds[lane] = { at = os.clock() + dur, kc = kc, m = "vim" }
+                        pcall(vim.SendKeyEvent, vim, true, kc, false, game)
+                    else
+                        holds[lane] = { at = os.clock() + dur, m = "direct" }
+                        task.spawn(function()
+                            pcall(notes.Hit, notes, notes.CurrentSide, lane)
+                        end)
+                    end
+                    st.hits = st.hits + 1
+                    break
+                end
+            end
+        end
+    end
+end
+
+loop = rs.RenderStepped:Connect(function(dt)
+    if st.dead then return end
+    fixid()
+    pcall(step, dt)
+end)
